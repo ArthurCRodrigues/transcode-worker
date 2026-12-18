@@ -1,0 +1,8 @@
+[
+  {
+    "name": "orchestrator",
+    "listen": "0.0.0.0:18080",
+    "upstream": "orchestrator:8080",
+    "enabled": true
+  }
+]

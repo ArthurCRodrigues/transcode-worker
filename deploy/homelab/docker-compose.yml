@@ -1,0 +1,220 @@
+# transcode-worker home lab: a whole house on one machine.
+#
+#                         host :8080 (dashboard + admin API)
+#                                  |
+#   +------------------+   +--------------+    +-----------------------+
+#   | NAS (volume nas) |---| orchestrator |<---| toxiproxy  "the LAN"  |<---+
+#   | movies/          |   | (fake, in-   |    | orchestrator proxy    |    |
+#   | processed/       |   |  memory)     |    | :18080, API host:8474 |    |
+#   +------------------+   +--------------+    +-----------------------+    |
+#        ^  mounted at /nas by everyone                                      |
+#        |                                                                   |
+#   gaming-pc (4 CPUs)   moms-laptop (1 CPU)   raspberry-pi (0.5 CPU, 384 MB) |
+#        '--------------------- heartbeats + jobs ---------------------------'
+#
+# Workers never talk to the orchestrator directly: they go through toxiproxy,
+# so network faults (latency, blackholes, resets, partitions) can be injected
+# without touching the containers. See README.md and scripts/homelab-chaos.sh.
+#
+#   docker compose -f deploy/homelab/docker-compose.yml up -d --build
+#   open http://localhost:8080
+#
+# Knobs (environment variables, all optional):
+#   HOMELAB_BIND            host address for published ports (default 127.0.0.1;
+#                           0.0.0.0 exposes the dashboard and toxiproxy API to your LAN)
+#   HOMELAB_ORCH_PORT       dashboard/admin port on the host (default 8080)
+#   HOMELAB_TOXI_PORT       toxiproxy API port on the host (default 8474)
+#   HOMELAB_GAMING_PC_CPUS  CPU limit of gaming-pc (default 4.0; Docker refuses
+#                           a limit above the host's CPU count, so lower it on 2-CPU machines)
+#   HOMELAB_LOG_LEVEL       worker log level (default info)
+#   HOMELAB_WORKER_IMAGE / HOMELAB_ORCH_IMAGE  use prebuilt images (e.g. in CI)
+#
+# Restart policy: workers and the orchestrator use `unless-stopped`, like a
+# service on a real PC. This does NOT fight the chaos script: Docker treats
+# `docker kill` / `docker stop` as a manual stop and never auto-restarts those
+# (the script starts the container again itself, after a "power cut"). A worker
+# that crashes on its own IS restarted, and its RestartCount goes up: the chaos
+# script fails the run if any worker's RestartCount is not 0.
+
+name: homelab
+
+x-worker-image: &worker-image
+  image: ${HOMELAB_WORKER_IMAGE:-transcode-homelab/worker:dev}
+  build:
+    context: ../..
+    dockerfile: Dockerfile
+    target: worker
+    args:
+      VERSION: homelab
+
+# Settings every PC in the house shares. Per-PC values are merged in below.
+x-worker-env: &worker-env
+  WORKER_ORCHESTRATOR_URL: http://toxiproxy:18080
+  WORKER_SYNC_INTERVAL: 2s
+  WORKER_LOG_LEVEL: ${HOMELAB_LOG_LEVEL:-info}
+  WORKER_LOG_FORMAT: text
+  # Containers cannot use the host GPU here; software x264 only.
+  WORKER_HWACCEL: none
+  # A container sees the whole host's CPU/RAM, so "someone is using this PC"
+  # detection would just mirror your own machine. Disabled in the lab.
+  WORKER_BUSY_CPU_PERCENT: "0"
+  WORKER_BUSY_RAM_PERCENT: "0"
+  WORKER_MIN_FREE_DISK_MB: "256"
+  # Sample clips are short: a minute without progress means ffmpeg is stuck.
+  WORKER_STALL_TIMEOUT: 60s
+
+x-worker: &worker
+  <<: *worker-image
+  init: true
+  restart: unless-stopped
+  # Longer than the worker's own 15 s graceful shutdown, so `docker stop`
+  # exercises the graceful path instead of ending in SIGKILL.
+  stop_grace_period: 20s
+  networks: [lan]
+  depends_on:
+    nas-init:
+      condition: service_completed_successfully
+    toxiproxy:
+      condition: service_healthy
+
+services:
+  # One-shot: prepares the NAS share (sample clips + permissions) and exits.
+  nas-init:
+    <<: *worker-image
+    user: "0:0"
+    entrypoint: ["/bin/sh", "-ec"]
+    restart: "no"
+    networks: [lan]
+    volumes:
+      - nas:/nas
+    command:
+      - |
+        mkdir -p /nas/movies /nas/processed
+        if [ -z "$$(ls -A /nas/movies)" ]; then
+          echo "nas-init: generating sample clips (first run only)"
+          rm -rf /nas/.incoming && mkdir -p /nas/.incoming
+          clip() { # name WxH seconds fps tone_hz pattern
+            ffmpeg -hide_banner -loglevel error -nostdin -y \
+              -f lavfi -i "$$6=size=$$2:rate=$$4:duration=$$3" \
+              -f lavfi -i "sine=frequency=$$5:sample_rate=48000:duration=$$3" \
+              -map 0:v -map 1:a -c:v libx264 -preset ultrafast -pix_fmt yuv420p \
+              -g $$(($$4 * 2)) -c:a aac -b:a 96k -ac 2 -shortest "/nas/.incoming/$$1"
+            echo "  movies/$$1  $$2  $${3}s"
+          }
+          clip family-trip.mp4  1280x720 40 30 440 testsrc2
+          clip birthday.mkv     1280x720 30 25 523 smptehdbars
+          clip cat-on-piano.mp4 640x360  20 30 659 testsrc2
+          clip school-play.mkv  640x360  15 25 784 testsrc
+          mv /nas/.incoming/* /nas/movies/ && rmdir /nas/.incoming
+        fi
+        # Workers run as uid 10001 (see Dockerfile) and must be able to publish.
+        chown -R 10001:10001 /nas
+        chmod -R u+rwX,g+rwX /nas
+        echo "nas-init: NAS ready:" && ls -l /nas/movies
+
+  orchestrator:
+    image: ${HOMELAB_ORCH_IMAGE:-transcode-homelab/fake-orchestrator:dev}
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+      target: fake-orchestrator
+      args:
+        VERSION: homelab
+    # Lease = 5x the workers' 2 s sync interval: a PC that stops heartbeating
+    # (pulled plug, sleep, Wi-Fi gone) loses its job after ~10 s.
+    # max-attempts is generous because the chaos script interrupts jobs on purpose.
+    command: ["--addr", ":8080", "--nas", "/nas", "--lease", "10s", "--max-attempts", "10", "--log-format", "text"]
+    restart: unless-stopped
+    networks: [lan]
+    ports:
+      - "${HOMELAB_BIND:-127.0.0.1}:${HOMELAB_ORCH_PORT:-8080}:8080"
+    volumes:
+      # The orchestrator only reads the share (source picker, output checks).
+      - nas:/nas:ro
+    depends_on:
+      nas-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/admin/summary"]
+      interval: 3s
+      timeout: 3s
+      retries: 5
+      start_period: 15s
+
+  # The house network. Workers reach the orchestrator at toxiproxy:18080; the
+  # proxy is preloaded from toxiproxy.json and controlled through its API.
+  toxiproxy:
+    image: ghcr.io/shopify/toxiproxy:2.13.0
+    command: ["-host=0.0.0.0", "-config=/etc/toxiproxy/toxiproxy.json"]
+    restart: unless-stopped
+    networks: [lan]
+    ports:
+      - "${HOMELAB_BIND:-127.0.0.1}:${HOMELAB_TOXI_PORT:-8474}:8474"
+    volumes:
+      # `z` relabels the file for SELinux hosts (Fedora/RHEL with Podman); ignored elsewhere.
+      - ./toxiproxy.json:/etc/toxiproxy/toxiproxy.json:ro,z
+    depends_on:
+      orchestrator:
+        condition: service_started
+    healthcheck:
+      # The image is FROM scratch: no shell, but it ships the CLI.
+      test: ["CMD", "/toxiproxy-cli", "list"]
+      interval: 3s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+
+  # --- The PCs -------------------------------------------------------------
+  gaming-pc:
+    <<: *worker
+    hostname: gaming-pc
+    cpus: ${HOMELAB_GAMING_PC_CPUS:-4.0}
+    environment:
+      <<: *worker-env
+      WORKER_WORKER_ID: gaming-pc
+      WORKER_MAX_THREADS: "4"
+    volumes:
+      - nas:/nas
+      - gaming-pc-state:/var/lib/transcode-worker
+
+  moms-laptop:
+    <<: *worker
+    hostname: moms-laptop
+    cpus: 1.0
+    environment:
+      <<: *worker-env
+      WORKER_WORKER_ID: moms-laptop
+      WORKER_MAX_THREADS: "2"
+    volumes:
+      - nas:/nas
+      - moms-laptop-state:/var/lib/transcode-worker
+
+  raspberry-pi:
+    <<: *worker
+    hostname: raspberry-pi
+    cpus: 0.5
+    mem_limit: 384m
+    memswap_limit: 384m
+    # Want real ARM? Add `platform: linux/arm64` (needs qemu binfmt; very slow).
+    environment:
+      <<: *worker-env
+      WORKER_WORKER_ID: raspberry-pi
+      WORKER_PRIORITY: idle
+      WORKER_X264_PRESET: ultrafast
+      # cpus is a quota, not a core count: without a cap ffmpeg would start one
+      # thread per HOST core and blow through the 384 MB limit.
+      WORKER_MAX_THREADS: "2"
+    volumes:
+      - nas:/nas
+      - raspberry-pi-state:/var/lib/transcode-worker
+
+networks:
+  lan: {}
+
+volumes:
+  # The NAS share. Inspect it with: docker run --rm -v homelab_nas:/nas alpine ls -R /nas
+  nas: {}
+  # Each PC's durable state (undelivered results, job-in-progress marker).
+  gaming-pc-state: {}
+  moms-laptop-state: {}
+  raspberry-pi-state: {}
