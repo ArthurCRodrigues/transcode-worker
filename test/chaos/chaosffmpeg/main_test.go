@@ -107,10 +107,12 @@ func startShim(t *testing.T, profile string, fakeMS int, args ...string) *shimRu
 		"CHAOS_FFMPEG_PROFILE="+profile, "CHAOS_FFMPEG_STATE="+r.state,
 		"FAKE_PIDFILE="+r.pidfile, "FAKE_MS="+strconv.Itoa(fakeMS), "FAKE_EXIT=3")
 	r.cmd.Stdout, r.cmd.Stderr = r.stdout, r.stderr
+	// Bound Wait even if an orphaned grandchild still holds the pipes open.
+	r.cmd.WaitDelay = 5 * time.Second
 	if err := r.cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = r.cmd.Process.Kill(); _ = r.cmd.Wait(); r.killFake() })
+	t.Cleanup(func() { _ = r.cmd.Process.Kill(); r.killFake(); _ = r.cmd.Wait() })
 	return r
 }
 
@@ -315,10 +317,16 @@ func TestHangIgnoresSIGTERMAndDiesWithKill(t *testing.T) {
 	}
 	pid := r.fakePID()
 	_ = r.cmd.Process.Kill()
-	_ = r.cmd.Wait()
 	if runtime.GOOS != "linux" {
-		return // only Linux has parent-death signals
+		// Only Linux has parent-death signals. Elsewhere the frozen encoder
+		// outlives the shim and keeps its stdout pipe open, so Wait would
+		// block forever; kill it too (in production the worker kills the
+		// whole process group).
+		r.killFake()
+		_ = r.cmd.Wait()
+		return
 	}
+	_ = r.cmd.Wait()
 	deadline := time.Now().Add(3 * time.Second)
 	for alive(pid) && time.Now().Before(deadline) {
 		time.Sleep(50 * time.Millisecond)

@@ -2,6 +2,7 @@ package harness
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/signal"
@@ -81,7 +82,8 @@ func TestWorkerLifecycle(t *testing.T) {
 	if err != nil || len(ps) != 1 || int(ps[0].PID) != w.PID() {
 		t.Fatalf("FindProcesses: %+v %v", ps, err)
 	}
-	if !w.LogContains(`"worker_id":"w1"`) || w.LogContains("must-not-leak") || !w.LogContains(w.HomeDir) {
+	home, _ := json.Marshal(w.HomeDir) // the log is JSON: Windows backslashes are escaped
+	if !w.LogContains(`"worker_id":"w1"`) || w.LogContains("must-not-leak") || !w.LogContains(string(home)) {
 		t.Fatalf("environment not isolated:\n%s", w.LogTail(5))
 	}
 

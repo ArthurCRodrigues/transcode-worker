@@ -159,8 +159,12 @@ func (p *plan) args() []string {
 			ext = ".m4s"
 			a = append(a, "-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", fmp4InitName)
 		}
-		a = append(a, "-hls_segment_filename", filepath.Join(r.Dir, "segment_%05d"+ext),
-			filepath.Join(r.Dir, protocol.RenditionPlaylistName))
+		// Forward slashes even on Windows: ffmpeg's HLS muxer finds the
+		// playlist's directory with strrchr(path, '/'), so with backslashes
+		// it writes the fMP4 init segment into its working directory instead
+		// of next to the playlist. Windows accepts either separator.
+		a = append(a, "-hls_segment_filename", filepath.ToSlash(filepath.Join(r.Dir, "segment_%05d"+ext)),
+			filepath.ToSlash(filepath.Join(r.Dir, protocol.RenditionPlaylistName)))
 	}
 	return a
 }

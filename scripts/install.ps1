@@ -250,8 +250,12 @@ function Write-ServiceEnvironment([hashtable]$Vars) {
     New-ItemProperty -Path $key -Name Environment -PropertyType MultiString -Value ([string[]]($keep + $added)) -Force | Out-Null
 }
 
+# Runs the worker binary and returns its exit code. The output must go to the
+# host: inside a function, a native command's stdout would otherwise become
+# part of the return value (an array), and "(Invoke-Worker ...) -ne 0" on an
+# array is truthy whenever the command printed anything.
 function Invoke-Worker {
-    & $script:Exe @args
+    & $script:Exe @args | Out-Host
     return $LASTEXITCODE
 }
 

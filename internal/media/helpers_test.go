@@ -62,7 +62,10 @@ func fakeTool(t *testing.T, name string) string {
 		t.Skipf("cannot build fake ffmpeg: %v", fakeErr)
 	}
 	dst := filepath.Join(t.TempDir(), name+exeSuffix())
-	if err := os.Link(fakeBin, dst); err != nil {
+	// Hard links are cheap, but not on Windows: no link to an executable can
+	// be deleted while any process runs it, so parallel tests sharing one
+	// binary would fail each other's TempDir cleanup.
+	if runtime.GOOS == "windows" || os.Link(fakeBin, dst) != nil {
 		copyTestFile(t, fakeBin, dst, 0o755)
 	}
 	return dst
