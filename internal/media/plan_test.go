@@ -15,7 +15,7 @@ const sourceScale = "scale=w='trunc(iw/2)*2':h='trunc(ih/2)*2'"
 
 func hlsArgs(dir, seg, ext string) []string {
 	return []string{"-f", "hls", "-hls_time", seg, "-hls_playlist_type", "vod", "-hls_flags", "independent_segments",
-		"-hls_segment_filename", filepath.Join(dir, "segment_%05d"+ext), filepath.Join(dir, "index.m3u8")}
+		"-hls_segment_filename", filepath.ToSlash(filepath.Join(dir, "segment_%05d"+ext)), filepath.ToSlash(filepath.Join(dir, "index.m3u8"))}
 }
 
 func cat(parts ...[]string) []string { return slices.Concat(parts...) }
@@ -86,7 +86,7 @@ func TestPlanArgs(t *testing.T) {
 				"-preset", "veryfast", "-x265-params", "log-level=error", "-tag:v", "hvc1"}, kf("2"), tail,
 				[]string{"-threads", "3", "-f", "hls", "-hls_time", "2", "-hls_playlist_type", "vod", "-hls_flags", "independent_segments",
 					"-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", "init.mp4",
-					"-hls_segment_filename", filepath.Join(r("0"), "segment_%05d.m4s"), filepath.Join(r("0"), "index.m3u8")}),
+					"-hls_segment_filename", filepath.ToSlash(filepath.Join(r("0"), "segment_%05d.m4s")), filepath.ToSlash(filepath.Join(r("0"), "index.m3u8"))}),
 		},
 		{
 			name: "interlaced source is deinterlaced once, before the split",

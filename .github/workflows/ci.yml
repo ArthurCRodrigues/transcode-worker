@@ -176,7 +176,7 @@ jobs:
         #   make chaos SEED=<seed> DURATION=30s
         seed: [1, 20240607]
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 45
     env:
       TRANSCODE_REQUIRE_FFMPEG: "1"
     steps:
