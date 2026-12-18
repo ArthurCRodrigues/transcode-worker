@@ -1,54 +1,40 @@
-# --- Binaries and Executables ---
-# Ignore the compiled outputs for all platforms
-transcode-worker
-transcode-worker.exe
-transcode-worker-mac
+# Build output (make build / make cross / goreleaser)
+/bin/
+/dist/
+# Binaries built with a plain `go build` in the repo root. Anchored with "/":
+# an unanchored "transcode-worker" would also ignore cmd/transcode-worker/.
+/transcode-worker
+/fake-orchestrator
 *.exe
 *.exe~
 *.dll
 *.so
 *.dylib
-
-# --- Go Specific ---
-# Ignore the vendor directory (unless you explicitly want to commit it)
-vendor/
-# Ignore test coverage files
-*.out
 *.test
 
-# --- Configurations (IMPORTANT) ---
-# Do NOT commit your active config.yml as it may contain your local IP/Paths
-configs/config.yml
-# Keep the example version so others know what to fill in
-!configs/config.yml.example
+# Coverage and profiles
+coverage.out
+coverage.html
+*.coverprofile
+*.pprof
 
-# --- Environment Variables ---
+# Local configuration and scratch (config-example.yml stays tracked)
+/config.yml
+/tmp/
 .env
 .env.local
 
-# --- IDEs and OS Specific ---
-# macOS specific
-.DS_Store
-.AppleDouble
-.LSOverride
+# Chaos and test artifacts
+/chaos-artifacts/
+chaos.log
 
-# JetBrains (GoLand)
+# Editors and OS files
 .idea/
-
-# VS Code
 .vscode/
 *.code-workspace
-
-# Linux/Fedora specific
+*.swp
 *~
-.fuse_hidden*
+.DS_Store
 .directory
+.fuse_hidden*
 .Trash-*
-
-# --- Project Specific (Transcoding) ---
-# Ignore the actual video segments generated during testing
-streams/
-internal/transcoder/test_output/
-*.m3u8
-*.ts
-logs/
