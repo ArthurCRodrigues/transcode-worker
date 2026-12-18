@@ -1,155 +1,203 @@
 # transcode-worker
 
-This project provides a worker service for managing video transcoding jobs. It is part of an architecture designed for allowing low-power weak media servers to keep providing high quality data by delegating the transcoding job to available powerful devices across a worker registry.
+[![CI](https://github.com/ArthurCRodrigues/transcode-worker/actions/workflows/ci.yml/badge.svg)](https://github.com/ArthurCRodrigues/transcode-worker/actions/workflows/ci.yml)
+[![Chaos (nightly)](https://github.com/ArthurCRodrigues/transcode-worker/actions/workflows/chaos-nightly.yml/badge.svg)](https://github.com/ArthurCRodrigues/transcode-worker/actions/workflows/chaos-nightly.yml)
 
-It turns any commodity hardware (RaspberryPi,Linux or Windows pc) into a worker node of a distributed media server. 
+Turn every computer in your house into a video transcoder for your home media
+server. You drop a raw movie on the NAS; whichever PC is free (yours, your
+mom's, your brother's, a Raspberry Pi) picks up the job, reads the file
+straight from the NAS share, encodes it into adaptive HLS (several resolutions
+plus a master playlist) with ffmpeg, and publishes the result back to the
+share. When someone sits down to game, that PC quietly stops taking jobs.
 
-It does video segmentation of the input source and transcode heavy formats into web friendly ones.
+It is **local-first and home-sized**: one orchestrator on your LAN, a handful of
+workers, no cloud, no message broker, no database. A worker is a single static
+binary plus ffmpeg.
 
-## Workflow
-
-The worker operates in a pull-based architecture, autonomously discovering its host hardware capabilities and synchronizing with the orchestrator for transcoding jobs.
-
-### 1. Initial Registration
-
-On startup, the worker performs a deep inspection of its host environment and registers once with the orchestrator, declaring its static capabilities:
-
-**Registration Payload (POST `/api/v1/workers/register`):**
-```json
-{
-  "worker_id": "desktop-gaming-pc",
-  "capabilities": {
-    "supported_codecs": ["h264_nvenc", "hevc_nvenc", "libx264"],
-    "has_gpu": true,
-    "gpu_type": "nvidia",
-    "max_resolution": "4k"
-  }
-}
+```
+                      +--------------------------------------+
+                      |  NAS                                 |
+                      |   orchestrator  (job queue, leases)  |
+                      |   share: /movies/raw  /movies/hls    |
+                      +--------------------------------------+
+                         ^   |  HTTP (LAN)        ^   ^
+          register, sync |   | job assignment     |   |  SMB / NFS: read the raw
+          progress, done |   v                    |   |  file, publish the HLS
+       +-----------------+---+----+     +---------+---+-------------+
+       |  your PC        |   |    |     |  mom's PC   |  Raspberry Pi |
+       |  transcode-worker  ffmpeg |     |  transcode-worker ...       |
+       +--------------------------+     +-----------------------------+
 ```
 
-The worker discovers:
-- **CPU** Architecture and core count  
-- **GPU Acceleration** by probing `ffmpeg` encoders (NVENC, QSV, VAAPI)
-- **Supported Codecs** for hardware and software encoding
+This repository is the **worker**. The orchestrator is yours to build (or
+plug into your media server); it only has to speak the small HTTP protocol in
+[docs/protocol.md](docs/protocol.md). A complete in-memory
+[fake orchestrator](#try-it-without-an-orchestrator) ships with every release
+for trying things out.
 
-### 2. Continuous Sync Loop (Heartbeat + Job Assignment)
+## Features
 
-The worker continuously syncs with the orchestrator through a unified bidirectional endpoint. This replaces the old pattern of separate heartbeat and job polling loops:
+- **Verified hardware encoding, with fallback.** At startup the worker runs a
+  real test encode on every hardware encoder ffmpeg claims to have (NVENC, Quick
+  Sync, VAAPI, VideoToolbox, AMF, V4L2 on the Pi) and advertises only the ones
+  that work. If a hardware encode crashes mid-job, it retries in software.
+- **Single-pass multi-rendition HLS.** The source is decoded once and every
+  rendition is encoded in the same ffmpeg run, with keyframes aligned across
+  renditions. Never upscales.
+- **Durable results.** Finished jobs are written to an on-disk outbox and
+  delivered until the orchestrator acknowledges them, so a result survives a
+  NAS reboot, a Wi-Fi drop or a worker restart.
+- **No half-written output.** Renditions are staged next to their destination
+  and swapped in with renames; the master playlist goes last. Players never
+  see a partial transcode.
+- **Crash recovery.** If a PC is switched off mid-job, the next start kills
+  any orphaned ffmpeg, cleans up leftovers and reports the job as retryable.
+  The orchestrator hands it to another worker in the meantime.
+- **A good houseguest.** ffmpeg runs at low priority. While the PC is busy
+  (CPU or RAM above a threshold) the worker reports itself `BUSY` and takes no
+  new jobs. While a job runs it keeps the PC from going to sleep, and only
+  then. Idle, it uses about 11 MB of RAM and roughly zero CPU (measured:
+  20 ms of CPU time per minute).
+- **Zero-config discovery.** `orchestrator_url: auto` finds the orchestrator on
+  the LAN with mDNS, so the same config works on every PC.
+- **Runs everywhere.** Linux (x86-64, ARM64, ARMv7, ARMv6 / Raspberry Pi),
+  Windows (x64, ARM64), macOS (Intel, Apple Silicon), FreeBSD. One command
+  installs it as a systemd, launchd or Windows service.
+- **Chaos-tested.** Besides unit and end-to-end tests, a chaos suite kills
+  workers, drops, delays and corrupts HTTP responses, restarts the
+  orchestrator, crashes and hangs ffmpeg and makes the NAS read-only, then
+  checks that every job still finishes, with intact output, no leftovers and
+  no orphaned processes. See [docs/testing.md](docs/testing.md).
 
-**Sync Payload (POST `/api/v1/workers/sync`):**
-```json
-{
-  "worker_id": "desktop-gaming-pc",
-  "status": "IDLE",
-  "hardware_stats": {
-    "cpu_percent": 15.3,
-    "ram_percent": 42.1,
-    "is_busy": false
-  },
-  "current_job_id": ""
-}
+## Quick start
+
+You need: the NAS share mounted on the PC, ffmpeg installed, and the address of
+your orchestrator (or `auto` if it advertises itself with mDNS).
+
+**Linux and macOS**: one line installs, configures and starts the service:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ArthurCRodrigues/transcode-worker/main/scripts/install.sh \
+  | sh -s -- --orchestrator http://192.168.1.10:8080 --nas /mnt/nas
 ```
 
-**Sync Response:**
-```json
-{
-  "ack": true,
-  "assigned_job": {
-    "job_id": "job-1767791635",
-    "movie_id": "movie-456",
-    "input": {
-      "source_url": "movies/sample_3840x2160.mkv",
-      "format": "mkv"
-    },
-    "outputs": [
-      {
-        "resolution": "720p",
-        "bitrate": "2500k",
-        "codec": "h264_nvenc",
-        "dest_path": "processed/sample/720p/"
-      }
-    ],
-    "hls_settings": {
-      "master_playlist_name": "index.m3u8",
-      "segment_time": 6
-    }
-  }
-}
+**Windows**: in PowerShell opened with *Run as administrator* (it asks the
+questions, including which account the service should use to reach the NAS):
+
+```powershell
+irm https://raw.githubusercontent.com/ArthurCRodrigues/transcode-worker/main/scripts/install.ps1 | iex
 ```
 
-The sync loop serves dual purposes:
-- **When BUSY**: Acts as a heartbeat to keep the worker registered
-- **When IDLE**: Receives job assignments directly in the response
+Run the same command again later to upgrade. It verifies the download's
+SHA-256, keeps your config and restarts the service.
 
-**Lazy Re-Registration**: If the orchestrator restarts and loses state, the next sync will fail with HTTP 404. The worker automatically re-registers and retries the sync, ensuring zero-downtime recovery.
+**Debian, Ubuntu, Raspberry Pi OS, Fedora, Alpine**: `.deb`, `.rpm` and
+`.apk` packages are attached to every
+[release](https://github.com/ArthurCRodrigues/transcode-worker/releases); they
+install a hardened systemd unit and a dedicated `transcode-worker` user. See
+[docs/setup/linux.md](docs/setup/linux.md).
 
-**Serial Execution Model**: The worker processes exactly one job at a time. When a job is assigned, the worker status changes to `BUSY` and the `current_job_id` field is populated. During this time, the sync loop continues but no new jobs are assigned. This ensures:
-- Predictable resource usage (no job contention)
-- Simpler error handling and recovery
-- Clear reporting of what the worker is doing at any moment
+**By hand**: download the archive for your platform from the releases page,
+then:
 
-### 3. Progress Reporting
-
-During transcoding, the worker sends periodic progress updates:
-
-**Progress Update Payload (PATCH `/api/v1/jobs/{job_id}`):**
-```json
-{
-  "worker_id": "desktop-gaming-pc",
-  "status": "PROCESSING",
-  "progress": 45.8,
-  "current_fps": 87.3,
-  "eta_sec": 120
-}
+```sh
+sudo transcode-worker init --orchestrator http://192.168.1.10:8080 --nas /mnt/nas
+sudo transcode-worker service install
+sudo transcode-worker service start
+sudo transcode-worker check      # diagnoses config, ffmpeg, encoders, NAS access, disk, orchestrator
 ```
 
-### 4. Job Completion
+Per-platform details (NAS mounts, permissions, GPU access, sleep settings):
+[Linux and Raspberry Pi](docs/setup/linux.md) |
+[Windows](docs/setup/windows.md) |
+[macOS](docs/setup/macos.md).
 
-Upon completion (success or failure), the worker finalizes the job:
+### Try it without an orchestrator
 
-**Success Payload (POST `/api/v1/jobs/{job_id}/finalize`):**
-```json
-{
-  "status": "COMPLETED",
-  "manifest_url": "/processed/sample/720p/index.m3u8",
-  "metrics": {
-    "total_time_ms": 245680
-  }
-}
+Every release archive also contains `fake-orchestrator`, an in-memory
+orchestrator with a small web dashboard. Run it on the NAS (or any machine that
+sees the share) and point the workers at it:
+
+```sh
+fake-orchestrator --addr :8080 --nas /srv/media
+# then open http://<that-machine>:8080 and queue a job
 ```
 
-**Failure Payload:**
-```json
-{
-  "status": "FAILED",
-  "error_msg": "input file does not exist: /mnt/nas/movies/sample.mkv",
-  "metrics": {
-    "total_time_ms": 1250
-  }
-}
+## Configuration
+
+`transcode-worker init` writes the config file; every key is documented in
+[config-example.yml](config-example.yml). Any key can also be set with an
+environment variable `WORKER_<KEY>` (for example `WORKER_NAS_MOUNT_PATH`).
+
+| Key | Default | What it does |
+|---|---|---|
+| `orchestrator_url` | (required) | `http://host:port` of the orchestrator, or `auto` (mDNS) |
+| `nas_mount_path` | (required) | where the NAS share is mounted on this PC (`/mnt/nas`, `/Volumes/media`, `\\NAS\media`) |
+| `worker_id` | hostname | name shown by the orchestrator |
+| `auth_token` | none | shared secret sent as a bearer token |
+| `temp_dir` | `/var/tmp/transcode-worker` (Linux), `<temp>/transcode-worker` elsewhere | local scratch space for encoding (use a fast local disk) |
+| `state_dir` | per OS | outbox of undelivered results and the job marker |
+| `sync_interval` | `5s` | heartbeat and job poll period |
+| `hwaccel` | `auto` | `auto`, `none`, or a list such as `nvenc,qsv` |
+| `encoder_fallback` | `true` | fall back to another encoder of the same codec |
+| `priority` | `low` | ffmpeg CPU priority: `low`, `idle`, `normal` |
+| `max_threads` | `0` | cap ffmpeg threads (0 = ffmpeg decides) |
+| `busy_cpu_percent` / `busy_ram_percent` | `85` / `90` | stop taking jobs while the PC is this busy |
+| `stall_timeout` | `5m` | abort a job when ffmpeg stops making progress |
+| `prevent_sleep` | `true` | keep the PC awake while (only while) a job runs |
+| `log_level` / `log_format` | `info` / `text` | logging |
+
+## How a job flows
+
+1. The worker **registers** with the orchestrator, listing the encoders that
+   passed its test encode.
+2. Every few seconds it **syncs**: a heartbeat with its status (`IDLE` or
+   `BUSY` with a reason) and load. When it is idle, the sync response may
+   carry a **job**.
+3. It probes the source on the share, runs **one ffmpeg pass** for all
+   renditions into local scratch space, and reports **progress**.
+4. It **publishes** each rendition to the share atomically, then the master
+   playlist.
+5. It **finalizes** the job (result saved to disk first, retried until
+   acknowledged) and goes back to idle.
+
+If a worker disappears, the orchestrator notices the missing heartbeats and
+requeues the job. The full contract, including what the orchestrator must do,
+is in [docs/protocol.md](docs/protocol.md).
+
+## Testing and chaos engineering
+
+| Layer | Command | What it covers |
+|---|---|---|
+| Unit | `make test` | every package, with the race detector; ffmpeg tests use tiny generated clips |
+| End-to-end | `make integration` | the real binary against the fake orchestrator |
+| Chaos | `make chaos` | fault injection for minutes at a time, with invariant checks |
+| Home lab | `make homelab-up`, `make homelab-chaos` | a NAS, an orchestrator and several workers in Docker, attacked with kills, pauses and network cuts |
+
+Each chaos run is driven by a **seed**. The seed is printed at the start, and
+`make chaos SEED=<n>` replays the same sequence of faults, so a failure seen in
+CI can be reproduced on your desk. CI runs a short chaos smoke test on every
+pull request and a longer run with a random seed every night. Details:
+[docs/testing.md](docs/testing.md).
+
+## Development
+
+Requires Go (see `go.mod`) and, for most tests, ffmpeg.
+
+```sh
+make help               # list targets
+make build              # bin/transcode-worker and bin/fake-orchestrator
+make test               # unit tests (-race)
+make lint               # golangci-lint + gofmt
+make integration        # end-to-end tests
+make chaos SEED=42      # chaos suite, replaying seed 42
+make cross              # every release target into dist/
+make fake-orchestrator  # local orchestrator on :8080
 ```
 
-### Video HLS Pipeline
+See [CONTRIBUTING.md](CONTRIBUTING.md) and the design notes in
+[docs/architecture.md](docs/architecture.md).
 
-The worker treats transcoding as an atomic transaction. The pipeline follows the steps below:
-- **Ingest:** Reads raw media directly from the NAS
-- **Process:** Executes FFMpeg to generate HLS playlists and segments.
-- **Stage:** Writes all artifacts to a local temporary directory.
-- **Commit:** Performs a bulk transfer to the NAS only upon succesful completion.
+## License
 
-## Setting up the worker
-Before running the worker, make sure to setup the necessary [configurations](config-example.yml). 
-### Prerequisites
-- **Go 1.21+** for building
-- **FFmpeg** with desired encoders (h264_nvenc, libx264, etc.)
-- **FFprobe** for media inspection
-- **Mounted NAS storage** for accessing raw files and storing outputs
-
-Setting up the worker as background service is differet depending on the OS you're in. The documentation provides guides for linux and windows machines:
-- [linux](docs/setup/linux.md)
-- [windows](docs/setup/windows.md)
-
-
-
-
-
+[MIT](LICENSE)
