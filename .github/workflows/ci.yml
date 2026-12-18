@@ -1,0 +1,476 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # Superseded PR runs are cancelled; every commit on main gets a full run.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  # Keep the minor version in sync with the `go` line in go.mod. We don't use
+  # go-version-file because go.mod says `go 1.26.0` with no toolchain line, so
+  # setup-go would install exactly 1.26.0 and govulncheck would flag standard
+  # library CVEs that later patch releases already fixed.
+  GO_VERSION: "1.26.x"
+  GOLANGCI_LINT_VERSION: v2.16
+  VERSION_PKG: github.com/ArthurCRodrigues/transcode-worker/internal/version
+
+defaults:
+  run:
+    # Explicit bash gives `-eo pipefail` on every OS, including Windows.
+    shell: bash
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: true
+
+      - name: gofmt
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "::error::Files not formatted with gofmt (run 'golangci-lint fmt' or 'gofmt -w .'):"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: ${{ env.GOLANGCI_LINT_VERSION }}
+
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
+      - name: go mod tidy
+        run: |
+          if ! go mod tidy -diff; then
+            echo "::error::go.mod/go.sum are not tidy; run 'go mod tidy' and commit the result"
+            exit 1
+          fi
+
+      - name: actionlint
+        # shellcheck is preinstalled on ubuntu runners, so actionlint also checks run: scripts.
+        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+
+  packaging:
+    name: Scripts and packaging
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: shellcheck
+        # Warnings and errors only: the runner's (older) shellcheck reports
+        # info-level false positives such as SC2317 for functions run by trap.
+        run: shellcheck --version && shellcheck --severity=warning scripts/*.sh deploy/systemd/*.sh
+
+      - name: PowerShell installer (parse and PSScriptAnalyzer)
+        shell: pwsh
+        run: |
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile("$PWD/scripts/install.ps1", [ref]$null, [ref]$errors)
+          if ($errors) { $errors | Format-List; throw "install.ps1 has syntax errors" }
+          if (-not (Get-Module -ListAvailable PSScriptAnalyzer)) {
+            Install-Module PSScriptAnalyzer -Scope CurrentUser -Force
+          }
+          $issues = Invoke-ScriptAnalyzer -Path scripts/install.ps1 -Severity Warning,Error -ExcludeRule PSAvoidUsingWriteHost
+          if ($issues) { $issues | Format-Table -AutoSize | Out-String -Width 200; throw "PSScriptAnalyzer found issues" }
+
+      - name: launchd plist is valid
+        run: python3 -c 'import plistlib,sys; [plistlib.load(open(p,"rb")) for p in sys.argv[1:]]' deploy/launchd/*.plist
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: true
+
+      - name: goreleaser check
+        uses: goreleaser/goreleaser-action@v7
+        with:
+          version: "~> v2"
+          args: check
+
+  test:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    env:
+      TRANSCODE_REQUIRE_FFMPEG: "1"
+    steps:
+      - name: Keep LF line endings (Windows runners default to autocrlf)
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: true
+      - uses: ./.github/actions/setup-ffmpeg
+
+      - name: go test
+        run: go test -race -shuffle=on -count=1 -coverprofile=coverage.out ./...
+
+      - name: Coverage summary
+        if: runner.os == 'Linux'
+        run: |
+          {
+            echo "### Coverage"
+            echo '```'
+            go tool cover -func=coverage.out | tail -n 1
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload coverage
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage
+          path: coverage.out
+          retention-days: 14
+
+  integration:
+    name: Integration (e2e)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      TRANSCODE_REQUIRE_FFMPEG: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: true
+      - uses: ./.github/actions/setup-ffmpeg
+      - name: go test -tags integration
+        run: go test -race -count=1 -tags integration ./test/e2e/...
+
+  chaos-smoke:
+    name: Chaos smoke (seed ${{ matrix.seed }})
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        # Fixed seeds so a red run on a PR is reproducible with
+        #   make chaos SEED=<seed> DURATION=30s
+        seed: [1, 20240607]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      TRANSCODE_REQUIRE_FFMPEG: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: true
+      - uses: ./.github/actions/setup-ffmpeg
+
+      - name: make chaos
+        env:
+          # Logs, state and reports of every experiment, uploaded on failure.
+          CHAOS_FLAGS: -chaos.artifacts=${{ runner.temp }}/chaos-artifacts -chaos.report=${{ runner.temp }}/chaos-report.txt
+        run: make chaos SEED=${{ matrix.seed }} DURATION=30s CHAOS_FLAGS="$CHAOS_FLAGS" 2>&1 | tee chaos.log
+
+      - name: Chaos report
+        if: always()
+        env:
+          REPORT: ${{ runner.temp }}/chaos-report.txt
+        run: |
+          if [ -f "$REPORT" ]; then
+            { echo "### Chaos report (seed ${{ matrix.seed }})"; echo '```'; cat "$REPORT"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload chaos logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: chaos-smoke-seed-${{ matrix.seed }}
+          path: |
+            chaos.log
+            ${{ runner.temp }}/chaos-report.txt
+            ${{ runner.temp }}/chaos-artifacts/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  build:
+    name: Build ${{ matrix.goos }}/${{ matrix.goarch }}${{ matrix.goarm && format('v{0}', matrix.goarm) || '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { goos: linux, goarch: amd64 }
+          - { goos: linux, goarch: arm64 }
+          - { goos: linux, goarch: arm, goarm: "7" } # Raspberry Pi 2/3/4 on 32-bit OS
+          - { goos: linux, goarch: arm, goarm: "6" } # Raspberry Pi 1 / Zero
+          - { goos: windows, goarch: amd64 }
+          - { goos: windows, goarch: arm64 }
+          - { goos: darwin, goarch: amd64 }
+          - { goos: darwin, goarch: arm64 }
+          - { goos: freebsd, goarch: amd64 }
+    env:
+      CGO_ENABLED: "0"
+      GOOS: ${{ matrix.goos }}
+      GOARCH: ${{ matrix.goarch }}
+      GOARM: ${{ matrix.goarm }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # tags, for git describe
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: true
+
+      - name: go build
+        id: build
+        run: |
+          name="transcode-worker_${GOOS}_${GOARCH}${GOARM:+v$GOARM}"
+          ext=""
+          if [ "$GOOS" = windows ]; then ext=".exe"; fi
+          version="$(git describe --tags --always --dirty)"
+          ldflags="-s -w -X ${VERSION_PKG}.Version=${version} -X ${VERSION_PKG}.Commit=${GITHUB_SHA::12} -X ${VERSION_PKG}.Date=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          mkdir -p "dist/$name"
+          go build -trimpath -ldflags "$ldflags" -o "dist/$name/transcode-worker$ext" ./cmd/transcode-worker
+          size="$(stat -c %s "dist/$name/transcode-worker$ext")"
+          {
+            echo "| target | version | size |"
+            echo "|---|---|---|"
+            echo "| \`$name\` | \`$version\` | $(numfmt --to=iec-i --suffix=B "$size") ($size bytes) |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+      - name: Upload binary
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.build.outputs.name }}
+          path: dist/${{ steps.build.outputs.name }}/
+          retention-days: 7
+
+  docker:
+    name: Docker images and home lab
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Build worker image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: worker
+          push: false
+          tags: transcode-worker:ci
+          cache-from: type=gha,scope=worker
+          cache-to: type=gha,mode=max,scope=worker
+
+      - name: Build fake-orchestrator image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: fake-orchestrator
+          push: false
+          tags: transcode-fake-orchestrator:ci
+          cache-from: type=gha,scope=fake-orchestrator
+          cache-to: type=gha,mode=max,scope=fake-orchestrator
+
+      - name: Validate home lab compose file
+        run: docker compose -f deploy/homelab/docker-compose.yml config --quiet
+
+  snapshot:
+    name: Release snapshot
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: true
+      - name: goreleaser (snapshot, nothing published)
+        uses: goreleaser/goreleaser-action@v7
+        with:
+          version: "~> v2"
+          args: release --snapshot --clean --skip=publish
+      - uses: actions/upload-artifact@v7
+        with:
+          name: snapshot
+          path: |
+            dist/checksums.txt
+            dist/*_linux_amd64.tar.gz
+            dist/*_darwin_amd64.tar.gz
+            dist/*_darwin_arm64.tar.gz
+            dist/*_windows_amd64.zip
+            dist/*_amd64.deb
+          retention-days: 3
+
+  # The real thing a family member runs: the installer, against a release
+  # snapshot served locally, with a fake orchestrator. It runs twice (install,
+  # then upgrade) and must end with the service running and registered.
+  installers:
+    name: Installer (${{ matrix.os }})
+    needs: snapshot
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v7
+        with:
+          name: snapshot
+          path: snapshot
+
+      - name: install.sh (install, upgrade, verify)
+        if: runner.os != 'Windows'
+        run: |
+          os=linux; [ "$RUNNER_OS" = macOS ] && os=darwin
+          arch=amd64; [ "$RUNNER_ARCH" = ARM64 ] && arch=arm64
+          archive="$(cd snapshot && ls transcode-worker_*_"${os}_${arch}".tar.gz)"
+          version="${archive#transcode-worker_}"
+          version="v${version%_"${os}_${arch}".tar.gz}"
+          worker_id="ci-${RUNNER_OS}"
+          nas="$RUNNER_TEMP/nas"
+          mkdir -p "$nas" "$RUNNER_TEMP/fo"
+          tar -xzf "snapshot/$archive" -C "$RUNNER_TEMP/fo" fake-orchestrator
+          (cd snapshot && python3 -m http.server 8765 --bind 127.0.0.1 >"$RUNNER_TEMP/http.log" 2>&1 &)
+          "$RUNNER_TEMP/fo/fake-orchestrator" --addr 127.0.0.1:8080 --nas "$nas" >"$RUNNER_TEMP/fake-orchestrator.log" 2>&1 &
+          sleep 2
+
+          for run in install upgrade; do
+            echo "::group::install.sh ($run)"
+            DOWNLOAD_URL=http://127.0.0.1:8765 sh scripts/install.sh --version "$version" \
+              --orchestrator http://127.0.0.1:8080 --nas "$nas" --worker-id "$worker_id" --no-prompt
+            echo "::endgroup::"
+          done
+
+          status="$(sudo /usr/local/bin/transcode-worker service status)"
+          echo "service status: $status"
+          for _ in $(seq 1 60); do
+            state="$(curl -fsS http://127.0.0.1:8080/admin/state 2>/dev/null)" || state=""
+            if grep -q "\"worker_id\":\"$worker_id\"" <<<"$state"; then
+              echo "worker $worker_id registered"
+              [ "$status" = running ] && exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::the installed service never registered with the orchestrator"
+          cat "$RUNNER_TEMP/fake-orchestrator.log"
+          if [ "$os" = linux ]; then sudo journalctl -u transcode-worker --no-pager | tail -n 100; fi
+          if [ "$os" = darwin ]; then sudo sh -c 'tail -n 100 /usr/local/var/log/transcode-worker.*.log' || true; fi
+          exit 1
+
+      - name: install.ps1 on Windows PowerShell 5.1 (install, upgrade, verify)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = Get-ChildItem -Path snapshot -Filter 'transcode-worker_*_windows_amd64.zip' | Select-Object -First 1
+          $version = 'v' + ($zip.Name -replace '^transcode-worker_(.+)_windows_amd64\.zip$', '$1')
+          $fo = Join-Path $env:RUNNER_TEMP 'fo'
+          Expand-Archive -Path $zip.FullName -DestinationPath $fo
+          New-Item -ItemType Directory -Force -Path C:\nas | Out-Null
+          Start-Process -FilePath python -ArgumentList '-m', 'http.server', '8765', '--bind', '127.0.0.1' -WorkingDirectory (Resolve-Path snapshot) -WindowStyle Hidden
+          Start-Process -FilePath (Join-Path $fo 'fake-orchestrator.exe') -ArgumentList '--addr', '127.0.0.1:8080', '--nas', 'C:\nas' `
+            -RedirectStandardOutput (Join-Path $env:RUNNER_TEMP 'fo.out.log') -RedirectStandardError (Join-Path $env:RUNNER_TEMP 'fo.err.log')
+          Start-Sleep -Seconds 3
+
+          $env:DOWNLOAD_URL = 'http://127.0.0.1:8765'
+          foreach ($run in 'install', 'upgrade') {
+            Write-Host "::group::install.ps1 ($run)"
+            & .\scripts\install.ps1 -Version $version -Orchestrator http://127.0.0.1:8080 -NasPath C:\nas -WorkerId ci-Windows -NoPrompt
+            if ($LASTEXITCODE -ne 0) { throw "install.ps1 ($run) failed with exit code $LASTEXITCODE" }
+            Write-Host '::endgroup::'
+          }
+
+          $service = Get-Service -Name transcode-worker
+          Write-Host "service status: $($service.Status)"
+          for ($i = 0; $i -lt 60; $i++) {
+            $state = (Invoke-WebRequest -UseBasicParsing -Uri http://127.0.0.1:8080/admin/state).Content
+            if ($state -match '"worker_id":"ci-Windows"' -and $service.Status -eq 'Running') { Write-Host 'worker ci-Windows registered'; exit 0 }
+            Start-Sleep -Seconds 1
+            $service.Refresh()
+          }
+          Write-Host '::error::the installed service never registered with the orchestrator'
+          Get-Content (Join-Path $env:RUNNER_TEMP 'fo.err.log') -ErrorAction SilentlyContinue
+          Get-Content 'C:\ProgramData\transcode-worker\logs\transcode-worker.log' -Tail 100 -ErrorAction SilentlyContinue
+          exit 1
+
+  # The .deb with the hardened systemd unit and the dedicated service user.
+  deb-package:
+    name: Debian package under systemd
+    needs: snapshot
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: snapshot
+          path: snapshot
+      - name: Install, configure, start, verify, remove
+        run: |
+          sudo apt-get install -y ./snapshot/transcode-worker_*_amd64.deb
+          id transcode-worker
+          sudo install -d -m 0777 /srv/nas
+          mkdir -p "$RUNNER_TEMP/fo"
+          tar -xzf snapshot/transcode-worker_*_linux_amd64.tar.gz -C "$RUNNER_TEMP/fo" fake-orchestrator
+          "$RUNNER_TEMP/fo/fake-orchestrator" --addr 127.0.0.1:8080 --nas /srv/nas >"$RUNNER_TEMP/fake-orchestrator.log" 2>&1 &
+
+          sudo sed -i \
+            -e 's|^orchestrator_url:.*|orchestrator_url: "http://127.0.0.1:8080"|' \
+            -e 's|^nas_mount_path:.*|nas_mount_path: "/srv/nas"|' \
+            /etc/transcode-worker/config.yml
+          echo 'worker_id: "ci-deb"' | sudo tee -a /etc/transcode-worker/config.yml >/dev/null
+          sudo -u transcode-worker transcode-worker check --config /etc/transcode-worker/config.yml || true
+          sudo systemctl enable --now transcode-worker
+
+          ok=""
+          for _ in $(seq 1 60); do
+            state="$(curl -fsS http://127.0.0.1:8080/admin/state 2>/dev/null)" || state=""
+            if grep -q '"worker_id":"ci-deb"' <<<"$state"; then ok=1; break; fi
+            sleep 1
+          done
+          systemctl status transcode-worker --no-pager || true
+          if [ -z "$ok" ]; then
+            echo "::error::the packaged service never registered"
+            sudo journalctl -u transcode-worker --no-pager | tail -n 100
+            exit 1
+          fi
+          # systemd-managed directories, owned by the service user
+          sudo test -d /var/lib/transcode-worker
+          sudo test -d /var/cache/transcode-worker
+          stat -c '%U %n' /var/lib/transcode-worker /var/cache/transcode-worker
+
+          sudo apt-get remove -y transcode-worker
+          if systemctl is-active --quiet transcode-worker; then
+            echo "::error::service still running after package removal"
+            exit 1
+          fi

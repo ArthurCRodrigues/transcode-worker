@@ -1,0 +1,68 @@
+name: Set up ffmpeg
+description: >
+  Installs ffmpeg and ffprobe from the OS package manager (apt, Homebrew or
+  Chocolatey), retrying on flaky mirrors, and puts the real binaries on PATH.
+
+runs:
+  using: composite
+  steps:
+    - name: Install ffmpeg (Linux)
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        for attempt in 1 2 3; do
+          if sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg; then
+            exit 0
+          fi
+          echo "::warning::apt-get failed (attempt ${attempt}), retrying"
+          sleep $((attempt * 10))
+        done
+        exit 1
+
+    - name: Install ffmpeg (macOS)
+      if: runner.os == 'macOS'
+      shell: bash
+      env:
+        HOMEBREW_NO_AUTO_UPDATE: "1"
+        HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+      run: |
+        for attempt in 1 2 3; do
+          if brew install ffmpeg; then
+            exit 0
+          fi
+          echo "::warning::brew install failed (attempt ${attempt}), retrying"
+          sleep $((attempt * 10))
+        done
+        exit 1
+
+    - name: Install ffmpeg (Windows)
+      if: runner.os == 'Windows'
+      shell: bash
+      run: |
+        ok=""
+        for attempt in 1 2 3; do
+          if choco install ffmpeg -y --no-progress; then
+            ok=1
+            break
+          fi
+          echo "::warning::choco install failed (attempt ${attempt}), retrying"
+          sleep $((attempt * 10))
+        done
+        [ -n "$ok" ] || exit 1
+        # Chocolatey puts *shims* on PATH. Killing a shim does not kill the real
+        # ffmpeg behind it, which would confuse the orphan-process checks, so put
+        # the real bin directory first.
+        exe="$(find /c/ProgramData/chocolatey/lib/ffmpeg -name ffmpeg.exe -print -quit)"
+        if [ -z "$exe" ]; then
+          echo "::error::ffmpeg.exe not found under the chocolatey package"
+          exit 1
+        fi
+        cygpath -w "$(dirname "$exe")" >> "$GITHUB_PATH"
+
+    - name: Show ffmpeg version
+      shell: bash
+      run: |
+        command -v ffmpeg ffprobe
+        ffmpeg -hide_banner -version | sed -n 1p
+        ffprobe -hide_banner -version | sed -n 1p

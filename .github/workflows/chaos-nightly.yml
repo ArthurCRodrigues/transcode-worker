@@ -1,0 +1,188 @@
+name: Chaos (nightly)
+
+on:
+  schedule:
+    - cron: "17 3 * * *" # 03:17 UTC daily
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: Seed to replay (empty = random)
+        required: false
+        default: ""
+      duration:
+        description: Fault window per experiment (Go duration)
+        required: false
+        default: 5m
+
+permissions:
+  contents: read
+
+concurrency:
+  group: chaos-nightly
+  cancel-in-progress: false
+
+env:
+  GO_VERSION: "1.26.x" # keep in sync with go.mod (see ci.yml)
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  chaos:
+    name: Chaos suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 170
+    outputs:
+      seed: ${{ steps.seed.outputs.seed }}
+    env:
+      TRANSCODE_REQUIRE_FFMPEG: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: true
+      - uses: ./.github/actions/setup-ffmpeg
+
+      - name: Pick seed
+        id: seed
+        env:
+          INPUT_SEED: ${{ inputs.seed }}
+          INPUT_DURATION: ${{ inputs.duration }}
+        run: |
+          seed="${INPUT_SEED:-}"
+          if [ -z "$seed" ]; then
+            seed="$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')"
+          fi
+          case "$seed" in
+            ''|*[!0-9]*) echo "::error::seed must be a non-negative integer, got '$seed'"; exit 1 ;;
+          esac
+          duration="${INPUT_DURATION:-5m}"
+          case "$duration" in
+            *[!0-9a-z.]*|'') echo "::error::invalid duration '$duration'"; exit 1 ;;
+          esac
+          echo "seed=$seed" >> "$GITHUB_OUTPUT"
+          echo "duration=$duration" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Chaos run"
+            echo "Seed: \`$seed\`, duration: \`$duration\`"
+            echo
+            echo "Reproduce locally:"
+            echo '```sh'
+            echo "make chaos SEED=$seed DURATION=$duration"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: make chaos
+        env:
+          SEED: ${{ steps.seed.outputs.seed }}
+          DURATION: ${{ steps.seed.outputs.duration }}
+          # Logs, state and reports of every experiment, uploaded on failure.
+          CHAOS_FLAGS: -chaos.artifacts=${{ runner.temp }}/chaos-artifacts -chaos.report=${{ runner.temp }}/chaos-report.txt
+        # DURATION is per experiment, so allow plenty of time overall.
+        run: make chaos SEED="$SEED" DURATION="$DURATION" CHAOS_TIMEOUT=150m CHAOS_FLAGS="$CHAOS_FLAGS" 2>&1 | tee chaos.log
+
+      - name: Chaos report
+        if: always()
+        env:
+          REPORT: ${{ runner.temp }}/chaos-report.txt
+        run: |
+          if [ -f "$REPORT" ]; then
+            { echo "### Chaos report"; echo '```'; cat "$REPORT"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload chaos logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: chaos-nightly-seed-${{ steps.seed.outputs.seed }}
+          path: |
+            chaos.log
+            ${{ runner.temp }}/chaos-report.txt
+            ${{ runner.temp }}/chaos-artifacts/
+          if-no-files-found: ignore
+          retention-days: 30
+
+  homelab:
+    name: Docker home lab chaos
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      seed: ${{ steps.seed.outputs.seed }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Pick seed
+        id: seed
+        env:
+          INPUT_SEED: ${{ inputs.seed }}
+        run: |
+          seed="${INPUT_SEED:-}"
+          if [ -z "$seed" ]; then
+            seed="$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')"
+          fi
+          case "$seed" in
+            ''|*[!0-9]*) echo "::error::seed must be a non-negative integer, got '$seed'"; exit 1 ;;
+          esac
+          echo "seed=$seed" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Home lab chaos"
+            echo "Seed: \`$seed\`. Reproduce locally: \`make homelab-chaos SEED=$seed\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: make homelab-chaos
+        env:
+          SEED: ${{ steps.seed.outputs.seed }}
+          ARTIFACTS_DIR: ${{ runner.temp }}/homelab-artifacts
+        run: make homelab-chaos SEED="$SEED" 2>&1 | tee homelab-chaos.log
+
+      - name: Upload home lab logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: homelab-chaos-logs
+          path: |
+            homelab-chaos.log
+            ${{ runner.temp }}/homelab-artifacts/
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Tear down
+        if: always()
+        run: make homelab-down || true
+
+  report:
+    name: Report failure
+    needs: [chaos, homelab]
+    # Only for scheduled runs: a manual run's author is already watching it.
+    if: failure() && github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update the tracking issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SEED: ${{ needs.chaos.outputs.seed }}
+          HOMELAB_SEED: ${{ needs.homelab.outputs.seed }}
+          CHAOS_RESULT: ${{ needs.chaos.result }}
+          HOMELAB_RESULT: ${{ needs.homelab.result }}
+        run: |
+          body="Nightly chaos failed on $(date -u +%Y-%m-%d).
+
+          - chaos suite: ${CHAOS_RESULT} (seed \`${SEED:-n/a}\`, reproduce with \`make chaos SEED=${SEED:-<seed>} DURATION=5m\`)
+          - docker home lab: ${HOMELAB_RESULT} (seed \`${HOMELAB_SEED:-n/a}\`, reproduce with \`make homelab-chaos SEED=${HOMELAB_SEED:-<seed>}\`)
+
+          Run: ${RUN_URL}"
+          gh label create chaos-nightly --color B60205 --description "Nightly chaos run failed" --force
+          issue="$(gh issue list --label chaos-nightly --state open --limit 1 --json number --jq '.[0].number // empty')"
+          if [ -n "$issue" ]; then
+            gh issue comment "$issue" --body "$body"
+          else
+            gh issue create --title "Nightly chaos run failed" --label chaos-nightly --body "$body"
+          fi

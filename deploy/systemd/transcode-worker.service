@@ -1,0 +1,102 @@
+# systemd unit for transcode-worker.
+#
+# The .deb/.rpm packages install this file (to /lib/systemd/system or
+# /usr/lib/systemd/system) together with a "transcode-worker" system user.
+# For a manual install: copy it to /etc/systemd/system/, fix ExecStart if the
+# binary is in /usr/local/bin, create the user (or change User=/Group=), then
+#   sudo systemctl daemon-reload && sudo systemctl enable --now transcode-worker
+#
+# `transcode-worker service install` writes its own simpler unit. Use one or
+# the other, not both.
+#
+# To customize without editing this file (survives package upgrades):
+#   sudo systemctl edit transcode-worker
+# e.g. to run as your own user:
+#   [Service]
+#   User=alice
+#   Group=alice
+
+[Unit]
+Description=transcode-worker (home video transcoding worker)
+Documentation=https://github.com/ArthurCRodrigues/transcode-worker
+# Start once the network is really up and the NAS mounts from /etc/fstab
+# (NFS/SMB, mounted by remote-fs.target) are in place.
+Wants=network-online.target
+After=network-online.target remote-fs.target
+# If the share has a fixed mount point, uncomment so systemd mounts it first:
+#RequiresMountsFor=/mnt/nas
+# Keep restarting forever. The worker itself waits out a missing NAS or
+# orchestrator (it reports BUSY/nas_unavailable), so a crash loop here means
+# a real bug and the logs are what matter.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/transcode-worker run --config /etc/transcode-worker/config.yml
+
+# --- Account --------------------------------------------------------------
+# The package creates this user and adds it to the "video" and "render"
+# groups so hardware encoders (VAAPI, V4L2 M2M) work. It must be able to read
+# AND write the NAS share. See docs/setup/linux.md for mount options
+# (NFS root_squash/UIDs, SMB uid=/gid=).
+User=transcode-worker
+Group=transcode-worker
+
+# --- Directories ----------------------------------------------------------
+# systemd creates these, owned by User=. They only change the worker's
+# *defaults*: state_dir / temp_dir in config.yml still win if you set them.
+#  * State (outbox of unsent results, active-job marker) in /var/lib.
+#  * Scratch in /var/cache, NOT /tmp: on many distros (Fedora, Arch, Debian 13)
+#    /tmp is a RAM-backed tmpfs, far too small for a movie's worth of HLS.
+StateDirectory=transcode-worker
+CacheDirectory=transcode-worker
+Environment=XDG_STATE_HOME=/var/lib
+Environment=TMPDIR=/var/cache/transcode-worker
+# PrivateTmp= is deliberately off: it would give the worker its own /tmp,
+# wiped on every restart and invisible to `transcode-worker check`, so a
+# temp_dir under /tmp would quietly live somewhere other than you think.
+
+# --- Restarts and shutdown -------------------------------------------------
+Restart=always
+RestartSec=5
+# The worker needs at most ~15 s to stop ffmpeg and save the job result.
+TimeoutStopSec=30
+# SIGTERM goes to the worker only (it stops ffmpeg itself, cleanly); anything
+# still alive in the cgroup after TimeoutStopSec gets SIGKILL.
+KillMode=mixed
+
+# --- Be a good houseguest ---------------------------------------------------
+# ffmpeg inherits these: the desktop stays responsive while a job runs.
+Nice=10
+CPUSchedulingPolicy=batch
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+# Under memory pressure, prefer killing the worker over someone's browser.
+OOMScoreAdjust=500
+
+# --- Hardening ----------------------------------------------------------------
+NoNewPrivileges=true
+# /usr, /boot and /etc are read-only for the worker.
+ProtectSystem=full
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectHostname=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+LockPersonality=true
+# Netlink is needed to list interfaces for mDNS discovery.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+# Deliberately NOT set, because they break real setups:
+#  ProtectHome=          the share or scratch may live under /home
+#  PrivateDevices=       hides /dev/dri, /dev/nvidia*, /dev/video* (GPU encoders)
+#  ProtectClock=         implies a device allow-list, which also hides the GPU
+#  MemoryDenyWriteExecute=  some GPU drivers need W+X mappings
+#  SystemCallArchitectures=native  kills the 32-bit ARM build on Raspberry Pi
+#                        OS, which runs a 32-bit userland on a 64-bit kernel
+
+SyslogIdentifier=transcode-worker
+
+[Install]
+WantedBy=multi-user.target

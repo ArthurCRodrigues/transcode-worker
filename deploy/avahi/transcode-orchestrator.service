@@ -1,0 +1,25 @@
+<?xml version="1.0" standalone='no'?>
+<!DOCTYPE service-group SYSTEM "avahi-service.dtd">
+<!--
+  Advertises the transcode orchestrator on the LAN with mDNS / DNS-SD, so every
+  worker can use `orchestrator_url: auto` and keeps working if the NAS changes IP.
+
+  Install on the NAS (the machine running the orchestrator):
+      sudo cp transcode-orchestrator.service /etc/avahi/services/
+  Avahi picks it up automatically (no restart needed). Check from any machine:
+      avahi-browse -rt _transcode-orch._tcp
+
+  Adjust <port> if the orchestrator does not listen on 8080. TXT records:
+      path=    URL prefix of the API, e.g. path=/transcode (empty = none)
+      scheme=  http (default) or https
+  Workers resolve this to http://<NAS IPv4 address>:<port><path>.
+-->
+<service-group>
+  <name replace-wildcards="yes">Transcode orchestrator on %h</name>
+  <service>
+    <type>_transcode-orch._tcp</type>
+    <port>8080</port>
+    <txt-record>path=</txt-record>
+    <txt-record>scheme=http</txt-record>
+  </service>
+</service-group>
