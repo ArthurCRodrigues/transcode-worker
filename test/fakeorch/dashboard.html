@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>fake orchestrator · transcode-worker</title>
+<style>
+  :root {
+    --bg: #f6f5f1; --panel: #ffffff; --ink: #1d1d1b; --muted: #6b6a65; --line: #e4e2da;
+    --accent: #2f6f5e; --on-accent: #ffffff; --ok: #2f7d4f; --warn: #8f5d0c; --bad: #b4372f; --info: #2b6cb0; --track: #ecebe4;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #151614; --panel: #1e1f1c; --ink: #ecebe6; --muted: #9a998f; --line: #2f302b;
+      --accent: #6fc2a6; --on-accent: #0f1f1a; --ok: #64c48a; --warn: #e0b45a; --bad: #ef7d73; --info: #7db3ea; --track: #2a2b27;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  header { display: flex; align-items: baseline; gap: 1rem; flex-wrap: wrap;
+           padding: 1.1rem 1.5rem .6rem; border-bottom: 1px solid var(--line); }
+  h1 { font-size: 1.05rem; margin: 0; letter-spacing: .01em; }
+  h1 span { color: var(--muted); font-weight: 400; }
+  h2 { font-size: .8rem; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); margin: 1.4rem 0 .6rem; }
+  main { padding: 0 1.5rem 2rem; max-width: 1400px; }
+  .stats { display: flex; gap: 1.2rem; flex-wrap: wrap; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .stats b { color: var(--ink); }
+  .stats .bad b { color: var(--bad); }
+  .muted { color: var(--muted); }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .92em; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(270px, 1fr)); gap: .8rem; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: .8rem .9rem; }
+  .card .top { display: flex; justify-content: space-between; align-items: center; gap: .5rem; }
+  .card .name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .kv { display: grid; grid-template-columns: 4.2rem 1fr; gap: .15rem .6rem; margin-top: .55rem; font-size: .9em; }
+  .kv dt { color: var(--muted); } .kv dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+  .pill { display: inline-block; padding: .05rem .5rem; border-radius: 999px; font-size: .78rem; font-weight: 600;
+          border: 1px solid currentColor; white-space: nowrap; }
+  .s-idle, .s-completed { color: var(--ok); }
+  .s-busy, .s-assigned { color: var(--info); }
+  .s-queued { color: var(--muted); }
+  .s-failed, .s-dead, .s-gone { color: var(--bad); }
+  .s-warn { color: var(--warn); }
+  .bar { height: 6px; background: var(--track); border-radius: 3px; overflow: hidden; margin-top: 3px; }
+  .bar > i { display: block; height: 100%; background: var(--accent); transition: width .4s ease; }
+  .bar.hot > i { background: var(--warn); }
+  .chips span { display: inline-block; margin: 0 .25rem .2rem 0; padding: 0 .4rem; border-radius: 4px;
+                background: var(--track); font-size: .8em; }
+  table { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+  th, td { text-align: left; padding: .45rem .6rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { font-size: .75rem; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); font-weight: 600; }
+  tr:last-child td { border-bottom: 0; }
+  td.num { font-variant-numeric: tabular-nums; white-space: nowrap; }
+  details summary { cursor: pointer; color: var(--muted); }
+  details ol { margin: .3rem 0 0; padding-left: 1.2rem; font-size: .85em; }
+  form { display: flex; gap: .7rem; flex-wrap: wrap; align-items: end; background: var(--panel);
+         border: 1px solid var(--line); border-radius: 10px; padding: .8rem .9rem; }
+  label { display: flex; flex-direction: column; gap: .2rem; font-size: .8rem; color: var(--muted); }
+  input, select, button { font: inherit; color: var(--ink); background: var(--bg); border: 1px solid var(--line);
+                          border-radius: 6px; padding: .35rem .5rem; }
+  input[type=text] { min-width: 18rem; }
+  fieldset { border: 0; padding: 0; margin: 0; display: flex; gap: .5rem; align-items: center; }
+  fieldset label { flex-direction: row; align-items: center; gap: .2rem; color: var(--ink); font-size: .9rem; }
+  button { cursor: pointer; background: var(--accent); color: var(--on-accent); border-color: transparent; font-weight: 600; }
+  button.ghost { background: transparent; color: var(--muted); border-color: var(--line); font-weight: 500; }
+  #msg { font-size: .9em; }
+  .violations { border: 1px solid var(--bad); color: var(--bad); border-radius: 10px; padding: .6rem .9rem; margin-top: 1rem; }
+  .empty { color: var(--muted); padding: .8rem 0; }
+</style>
+</head>
+<body>
+<header>
+  <h1>transcode <span>· fake orchestrator</span></h1>
+  <div class="stats" id="stats">loading…</div>
+</header>
+<main>
+  <div id="violations"></div>
+
+  <h2>Add a job</h2>
+  <form id="quick">
+    <label>Source on the NAS
+      <input type="text" name="source" list="sources" placeholder="movies/holiday.mkv" required>
+      <datalist id="sources"></datalist>
+    </label>
+    <fieldset id="res">
+      <label><input type="checkbox" value="1080p" checked>1080p</label>
+      <label><input type="checkbox" value="720p" checked>720p</label>
+      <label><input type="checkbox" value="480p" checked>480p</label>
+      <label><input type="checkbox" value="360p">360p</label>
+      <label><input type="checkbox" value="240p">240p</label>
+    </fieldset>
+    <label>Codec
+      <select name="codec"><option>h264</option><option>hevc</option></select>
+    </label>
+    <label>Segment (s)
+      <input type="number" name="segment_time" min="1" max="60" value="6" style="width:5rem">
+    </label>
+    <button type="submit">Enqueue</button>
+    <button type="button" class="ghost" id="restart" title="Forget all workers, keep jobs: workers must re-register">Simulate restart</button>
+    <span id="msg" class="muted"></span>
+  </form>
+
+  <h2>Workers</h2>
+  <div id="workers" class="grid"></div>
+
+  <h2>Jobs</h2>
+  <div id="jobs"></div>
+</main>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const openJobs = new Set();
+
+function el(tag, attrs, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (k === "class") e.className = v; else if (k === "style") e.style.cssText = v; else e.setAttribute(k, v);
+  }
+  for (const k of kids) if (k != null) e.append(k instanceof Node ? k : String(k));
+  return e;
+}
+function pill(text, cls) { return el("span", {class: "pill s-" + cls}, text); }
+function bar(pct, hot) {
+  const p = Math.max(0, Math.min(100, Number(pct) || 0));
+  return el("div", {class: "bar" + (hot ? " hot" : "")}, el("i", {style: "width:" + p + "%"}));
+}
+function ago(ts, now) {
+  if (!ts) return "never";
+  const s = Math.max(0, (new Date(now) - new Date(ts)) / 1000);
+  if (s < 2) return "just now";
+  if (s < 90) return Math.round(s) + "s ago";
+  if (s < 5400) return Math.round(s / 60) + "m ago";
+  return Math.round(s / 3600) + "h ago";
+}
+function fmtTime(ts) { return ts ? new Date(ts).toLocaleTimeString() : ""; }
+
+function renderStats(st) {
+  const c = {queued: 0, assigned: 0, completed: 0, failed: 0, dead: 0};
+  for (const j of st.jobs) c[j.state] = (c[j.state] || 0) + 1;
+  const idle = st.workers.filter(w => w.status === "IDLE").length;
+  const box = $("stats");
+  box.replaceChildren(
+    el("span", {}, el("b", {}, st.workers.length), " workers (", idle, " idle)"),
+    el("span", {}, el("b", {}, c.queued), " queued"),
+    el("span", {}, el("b", {}, c.assigned), " running"),
+    el("span", {}, el("b", {}, c.completed), " done"),
+    el("span", {class: c.failed + c.dead ? "bad" : ""}, el("b", {}, c.failed + c.dead), " failed"),
+    el("span", {class: st.violations.length ? "bad" : ""}, el("b", {}, st.violations.length), " violations"),
+    el("span", {}, "restarts ", el("b", {}, st.counters.restarts)));
+}
+
+function renderViolations(st) {
+  const box = $("violations");
+  if (!st.violations.length) { box.replaceChildren(); return; }
+  const ol = el("ol", {});
+  for (const v of st.violations.slice(-20)) {
+    ol.append(el("li", {}, fmtTime(v.at), " ", v.worker_id || "", " ", v.job_id || "", ": ", v.detail));
+  }
+  box.replaceChildren(el("div", {class: "violations"}, el("b", {}, "Protocol violations (a correct worker never causes these)"), ol));
+}
+
+function renderWorkers(st) {
+  const box = $("workers");
+  if (!st.workers.length) {
+    box.replaceChildren(el("div", {class: "empty"}, "No workers yet. Start transcode-worker on a PC with WORKER_ORCHESTRATOR_URL=" + location.origin));
+    return;
+  }
+  const cards = st.workers.map(w => {
+    const stale = (new Date(st.now) - new Date(w.last_seen)) / 1000 > 30;
+    const status = stale ? pill("silent", "gone") :
+      w.status === "IDLE" ? pill("idle", "idle") :
+      pill(w.status_reason ? w.status_reason.replace("_", " ") : (w.status || "registered").toLowerCase(),
+           w.status_reason === "transcoding" ? "busy" : "warn");
+    const hs = w.hardware_stats || {};
+    const info = w.info || {};
+    const kv = el("dl", {class: "kv"},
+      el("dt", {}, "CPU"), el("dd", {}, Math.round(hs.cpu_percent || 0) + "%", bar(hs.cpu_percent, hs.cpu_percent > 85)),
+      el("dt", {}, "RAM"), el("dd", {}, Math.round(hs.ram_percent || 0) + "%", bar(hs.ram_percent, hs.ram_percent > 90)),
+      el("dt", {}, "Job"), el("dd", {}, w.current_job_id ? el("span", {class: "mono"}, w.current_job_id + " · " + (w.current_job_progress || 0).toFixed(0) + "%") : el("span", {class: "muted"}, "none"),
+                                       w.current_job_id ? bar(w.current_job_progress) : null),
+      el("dt", {}, "Seen"), el("dd", {}, ago(w.last_seen, st.now), el("span", {class: "muted"}, " · " + w.jobs_completed + " done, " + w.jobs_failed + " failed")),
+      el("dt", {}, "Host"), el("dd", {class: "muted"}, [info.hostname, info.os && info.os + "/" + info.arch, info.cpu_cores && info.cpu_cores + " cores", info.version].filter(Boolean).join(" · ")),
+      el("dt", {}, "Encoders"), el("dd", {class: "chips"}, ...((info.encoders && info.encoders.length ? info.encoders : w.capabilities) || []).map(e => el("span", {}, e))));
+    return el("div", {class: "card"}, el("div", {class: "top"}, el("span", {class: "name", title: w.worker_id}, w.worker_id), status), kv);
+  });
+  box.replaceChildren(...cards);
+}
+
+function renderJobs(st) {
+  const box = $("jobs");
+  if (!st.jobs.length) { box.replaceChildren(el("div", {class: "empty"}, "No jobs yet. Add one above.")); return; }
+  const rows = st.jobs.slice().reverse().slice(0, 300).map(j => {
+    const hist = el("ol", {}, ...j.history.slice(-25).map(e =>
+      el("li", {}, fmtTime(e.at), " ", e.type, e.worker_id ? " · " + e.worker_id : "", e.attempt ? " #" + e.attempt : "",
+         e.progress ? " " + e.progress.toFixed(0) + "%" : "", e.detail ? " · " + e.detail : "")));
+    const det = el("details", {}, el("summary", {}, j.history.length + " events"), hist);
+    if (openJobs.has(j.job_id)) det.open = true;
+    det.addEventListener("toggle", () => det.open ? openJobs.add(j.job_id) : openJobs.delete(j.job_id));
+    const outcome = j.state === "completed" ? el("span", {class: "mono"}, j.manifest_url || "") :
+      j.error_msg ? el("span", {class: "s-failed"}, j.error_msg) : el("span", {class: "muted"}, j.note || "");
+    return el("tr", {},
+      el("td", {class: "mono"}, j.job_id, el("div", {class: "muted"}, (j.spec.input && j.spec.input.source_url) || "")),
+      el("td", {}, pill(j.state, j.state)),
+      el("td", {class: "mono"}, j.worker_id || ""),
+      el("td", {class: "num", title: "attempts started / failed / assignments"}, j.attempts + " / " + j.failures + " / " + j.assignments),
+      el("td", {style: "min-width:8rem"}, (j.progress || 0).toFixed(0) + "%", bar(j.progress)),
+      el("td", {}, outcome),
+      el("td", {}, det));
+  });
+  box.replaceChildren(el("table", {},
+    el("thead", {}, el("tr", {}, ...["Job", "State", "Worker", "Att/Fail/Asg", "Progress", "Result", "History"].map(h => el("th", {}, h)))),
+    el("tbody", {}, ...rows)));
+}
+
+async function refresh() {
+  try {
+    const r = await fetch("/admin/state", {cache: "no-store"});
+    const st = await r.json();
+    st.workers = st.workers || []; st.jobs = st.jobs || []; st.violations = st.violations || [];
+    for (const j of st.jobs) { j.history = j.history || []; j.spec = j.spec || {}; }
+    renderStats(st); renderViolations(st); renderWorkers(st); renderJobs(st);
+  } catch (e) {
+    $("stats").textContent = "orchestrator unreachable: " + e;
+  }
+}
+
+async function loadSources() {
+  try {
+    const list = await (await fetch("/admin/sources")).json();
+    $("sources").replaceChildren(...list.map(s => el("option", {value: s})));
+  } catch (e) { /* optional */ }
+}
+
+$("quick").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const f = ev.target;
+  const body = {
+    source: f.source.value.trim(),
+    renditions: [...document.querySelectorAll("#res input:checked")].map(i => i.value),
+    codec: f.codec.value,
+    segment_time: Number(f.segment_time.value) || 0,
+  };
+  const r = await fetch("/admin/jobs/quick", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+  const out = await r.json().catch(() => ({}));
+  $("msg").textContent = r.ok ? "queued " + out.job_id : "error: " + (out.error || r.status);
+  $("msg").className = r.ok ? "muted" : "s-failed";
+  refresh();
+});
+$("restart").addEventListener("click", async () => {
+  if (!confirm("Forget all workers? (jobs are kept; workers re-register on their next sync)")) return;
+  await fetch("/admin/restart", {method: "POST"});
+  refresh();
+});
+
+refresh(); loadSources();
+setInterval(refresh, 1500);
+setInterval(loadSources, 30000);
+</script>
+</body>
+</html>

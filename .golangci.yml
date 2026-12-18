@@ -1,0 +1,136 @@
+# golangci-lint v2 configuration. Run with `make lint`; fix formatting with
+# `golangci-lint fmt`. The aim is to catch real bugs, not to argue about style.
+version: "2"
+
+run:
+  timeout: 5m
+  # Lint the tagged test suites too, so they keep compiling.
+  build-tags:
+    - integration
+    - chaos
+
+linters:
+  default: none
+  enable:
+    - bodyclose # unclosed HTTP response bodies leak connections
+    - copyloopvar # leftover `v := v` copies (Go >= 1.22)
+    - errcheck
+    - errorlint # use errors.Is/As and %w with wrapped errors
+    - gocritic
+    - gosec
+    - govet
+    - ineffassign
+    - misspell
+    - nolintlint # keep //nolint directives specific and explained
+    - revive
+    - staticcheck # includes the former gosimple and stylecheck
+    - unused
+    - usestdlibvars # http.MethodPost instead of "POST", etc.
+
+  settings:
+    govet:
+      enable:
+        - nilness
+        - unusedwrite
+
+    gocritic:
+      # Only checks that find likely bugs; style and performance checks are off.
+      enabled-tags:
+        - diagnostic
+      disabled-tags:
+        - style
+        - performance
+        - experimental
+        - opinionated
+
+    gosec:
+      excludes:
+        - G104 # unchecked errors: errcheck already covers this
+        - G115 # integer conversion overflow: noisy for sizes, PIDs and durations
+        - G204 # subprocess launched with variable: running ffmpeg/ffprobe is the job
+        - G301 # mkdir perms > 0750: output dirs on the NAS must be readable by the media server
+        - G302 # chmod/OpenFile perms > 0600: published HLS files and logs are meant to be readable
+        - G304 # file path from variable: we read configured dirs and NAS paths by design
+        - G306 # WriteFile perms > 0600: playlists and segments must be world readable
+        - G404 # math/rand: used for backoff jitter and reproducible chaos seeds, never secrets
+        # Taint analysis: paths, ffmpeg arguments and the orchestrator URL come from
+        # the local config and from jobs by design (argv, never a shell).
+        - G702 # command injection via taint
+        - G703 # path traversal via taint
+        - G704 # SSRF via taint
+
+    # misspell: no locale on purpose, so British and American spellings both pass.
+
+    staticcheck:
+      # golangci-lint's defaults, minus the QF* "quick fix" refactoring hints.
+      checks:
+        - all
+        - -ST1000
+        - -ST1003
+        - -ST1016
+        - -ST1020
+        - -ST1021
+        - -ST1022
+        - -QF*
+
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+
+    revive:
+      # A small set of uncontroversial rules (most are revive's defaults).
+      rules:
+        - name: blank-imports
+        - name: context-as-argument
+          arguments:
+            - allow-types-before: "*testing.T,*testing.B,testing.TB"
+        - name: context-keys-type
+        - name: dot-imports
+        - name: error-naming
+        - name: error-return
+        - name: error-strings
+        - name: errorf
+        - name: increment-decrement
+        - name: indent-error-flow
+        - name: range
+        - name: receiver-naming
+        - name: superfluous-else
+        - name: time-naming
+        - name: unexported-return
+        - name: unreachable-code
+        - name: var-declaration
+
+  exclusions:
+    generated: lax
+    presets:
+      - common-false-positives
+      - std-error-handling # unchecked Close/Flush/os.Remove* and fmt.Print*
+    rules:
+      # Tests may ignore errors in cleanup, use loose file permissions and
+      # compare sentinel errors directly.
+      - path: _test\.go
+        linters:
+          - errcheck
+          - errorlint
+          - gosec
+      # Test-support packages: fake orchestrator, chaos proxy, fixtures.
+      - path: ^(test/|internal/testutil/|cmd/fake-orchestrator/)
+        linters:
+          - gosec
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
+  settings:
+    gofmt:
+      simplify: true
+    goimports:
+      local-prefixes:
+        - github.com/ArthurCRodrigues/transcode-worker
+  exclusions:
+    generated: lax
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0

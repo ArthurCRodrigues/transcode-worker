@@ -1,0 +1,154 @@
+# GoReleaser v2 config. Tag a release with `git tag v2.0.0 && git push --tags`;
+# .github/workflows/release.yml then runs the tests and this file.
+# Try it locally with: goreleaser release --snapshot --clean
+version: 2
+
+project_name: transcode-worker
+
+report_sizes: true
+
+metadata:
+  mod_timestamp: "{{ .CommitTimestamp }}"
+
+builds:
+  - &build
+    id: transcode-worker
+    main: ./cmd/transcode-worker
+    binary: transcode-worker
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w
+      - -X github.com/ArthurCRodrigues/transcode-worker/internal/version.Version=v{{ .Version }}
+      - -X github.com/ArthurCRodrigues/transcode-worker/internal/version.Commit={{ .ShortCommit }}
+      - -X github.com/ArthurCRodrigues/transcode-worker/internal/version.Date={{ .Date }}
+    mod_timestamp: "{{ .CommitTimestamp }}"
+    # Same targets as the CI build matrix and `make cross` (linux/arm/7 is the
+    # separate build below).
+    goos: [linux, windows, darwin, freebsd]
+    goarch: [amd64, arm64, arm]
+    goarm: ["6"] # Raspberry Pi 1/Zero; also runs on every newer 32-bit ARM
+    ignore:
+      - { goos: windows, goarch: arm }
+      - { goos: darwin, goarch: arm }
+      - { goos: freebsd, goarch: arm }
+      - { goos: freebsd, goarch: arm64 }
+
+  # ARMv7 (Raspberry Pi 2/3/4 on a 32-bit OS) gets its own build ID so that it
+  # goes into the archives but not into the Linux packages: ARMv6 and ARMv7
+  # would both be "armhf" .debs, and the ARMv6 one works everywhere.
+  - <<: *build
+    id: transcode-worker-armv7
+    goos: [linux]
+    goarch: [arm]
+    goarm: ["7"]
+    ignore: []
+
+  - <<: *build
+    id: fake-orchestrator
+    main: ./cmd/fake-orchestrator
+    binary: fake-orchestrator
+    goarm: ["6", "7"]
+
+archives:
+  - id: default
+    ids: [transcode-worker, transcode-worker-armv7, fake-orchestrator]
+    formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    # e.g. transcode-worker_2.0.0_linux_armv7.tar.gz (scripts/install.* rely on this)
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}{{ with .Arm }}v{{ . }}{{ end }}"
+    files:
+      - README.md
+      - LICENSE
+      - config-example.yml
+      - deploy/systemd/*
+      - deploy/launchd/*
+      - deploy/avahi/*
+      - docs/setup/*.md
+
+checksum:
+  name_template: checksums.txt
+  algorithm: sha256
+
+snapshot:
+  version_template: "{{ incpatch .Version }}-next"
+
+changelog:
+  use: git
+  sort: asc
+  filters:
+    exclude:
+      - '^docs(\(.+\))?!?:'
+      - '^chore(\(.+\))?!?:'
+      - '^ci(\(.+\))?!?:'
+      - '^test(\(.+\))?!?:'
+      - "^Merge (pull request|branch)"
+
+nfpms:
+  - id: packages
+    ids: [transcode-worker]
+    package_name: transcode-worker
+    file_name_template: "{{ .ConventionalFileName }}"
+    vendor: ArthurCRodrigues
+    homepage: https://github.com/ArthurCRodrigues/transcode-worker
+    maintainer: ArthurCRodrigues <ArthurCRodrigues@users.noreply.github.com>
+    description: |-
+      Home video transcoding worker. Heartbeats an orchestrator on your LAN
+      (usually the NAS), pulls jobs and turns raw video on the NAS share into
+      adaptive HLS with ffmpeg, at low priority.
+    license: MIT
+    section: video
+    priority: optional
+    formats: [deb, rpm, apk]
+    bindir: /usr/bin
+    recommends:
+      - ffmpeg
+    contents:
+      - src: config-example.yml
+        dst: /etc/transcode-worker/config.yml
+        type: config|noreplace
+        file_info:
+          mode: 0640
+      - src: deploy/systemd/transcode-worker.service
+        dst: /lib/systemd/system/transcode-worker.service
+        packager: deb
+        file_info:
+          mode: 0644
+      - src: deploy/systemd/transcode-worker.service
+        dst: /usr/lib/systemd/system/transcode-worker.service
+        packager: rpm
+        file_info:
+          mode: 0644
+      - src: README.md
+        dst: /usr/share/doc/transcode-worker/README.md
+        file_info:
+          mode: 0644
+      - src: LICENSE
+        dst: /usr/share/doc/transcode-worker/copyright
+        file_info:
+          mode: 0644
+    scripts:
+      postinstall: deploy/systemd/postinstall.sh
+      preremove: deploy/systemd/preremove.sh
+
+release:
+  prerelease: auto
+  footer: |
+    ## Install
+
+    Linux / macOS:
+    ```sh
+    curl -fsSL https://raw.githubusercontent.com/ArthurCRodrigues/transcode-worker/main/scripts/install.sh | sh
+    ```
+
+    Windows (PowerShell as Administrator):
+    ```powershell
+    irm https://raw.githubusercontent.com/ArthurCRodrigues/transcode-worker/main/scripts/install.ps1 | iex
+    ```
+
+    Debian, Ubuntu, Raspberry Pi OS, Fedora and Alpine packages are attached
+    below (`.deb`, `.rpm`, `.apk`). Verify downloads against `checksums.txt`.

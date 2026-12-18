@@ -1,23 +1,110 @@
-# config.yml
+# transcode-worker configuration
+#
+# Easiest way to create this file:
+#   transcode-worker init --orchestrator http://192.168.1.10:8080 --nas /mnt/nas
+# then check it with:
+#   transcode-worker check
+#
+# Where the worker looks for it (first match wins): --config PATH, $WORKER_CONFIG,
+# ./config.yml, then the per-OS location:
+#   Linux    /etc/transcode-worker/config.yml (or ~/.config/transcode-worker/ for a user)
+#   macOS    /usr/local/etc/transcode-worker/config.yml (or ~/Library/Application Support/transcode-worker/)
+#   Windows  C:\ProgramData\transcode-worker\config.yml
+#
+# Every key can be overridden by an environment variable named WORKER_ plus the
+# key in upper case, e.g. WORKER_ORCHESTRATOR_URL or WORKER_NAS_MOUNT_PATH.
+# Command-line flags (--orchestrator, --nas, ...) override both.
+#
+# Only the first two settings are required. Everything else shows its default
+# and can stay commented out.
 
-# [REQUIRED] The base URL of the Udoo Quad control plane
-orchestrator_url: "http://192.168.1.100:8080"
+# Orchestrator (usually the NAS) address, or "auto" to find it on the LAN via
+# mDNS (it must advertise _transcode-orch._tcp).
+orchestrator_url: "http://192.168.1.10:8080"
 
-# [OPTIONAL] Unique identifier for this worker.
-# If left empty, the worker will use the machine's OS hostname.
-worker_id: ""
-
-# [REQUIRED] Local path where the NAS storage is mounted.
-# The worker assumes it can read raw files and write output here.
+# Where the NAS share is mounted on THIS computer. Jobs use paths relative to
+# the share root, so every worker can mount it wherever it likes.
+#   Linux: /mnt/nas    macOS: /Volumes/media    Windows: '\\NAS\media'
+# On Windows use the UNC path in single quotes, not a mapped drive letter:
+# services cannot see mapped drives.
 nas_mount_path: "/mnt/nas"
 
-# [OPTIONAL] Directory for temporary transcoding artifacts.
-# Ideally an SSD path for speed. Defaults to /tmp/transcode if not set.
-temp_dir: "/tmp/transcode-worker"
+# Name of this worker as shown by the orchestrator. Default: the hostname.
+#worker_id: "living-room-pc"
 
-# [OPTIONAL] How often to sync state with the orchestrator (in seconds).
-# This unified sync loop handles both heartbeat and job assignment.
-sync_interval: 10s
+# Shared secret sent as "Authorization: Bearer <token>", if the orchestrator
+# requires one. Keep this file private if you set it.
+#auth_token: ""
 
-# [OPTIONAL] Logging verbosity: debug, info, warn, error
-log_level: "info"
+# --- Local disks ---------------------------------------------------------------
+
+# Scratch space for transcoding: a fast local disk with room for the output of
+# one movie. Default: /var/tmp/transcode-worker on Linux/BSD (disk-backed,
+# unlike /tmp which is often a RAM disk), <system temp dir>/transcode-worker
+# on Windows and macOS.
+#temp_dir: "/var/tmp/transcode-worker"
+
+# Small durable state: results not yet delivered to the orchestrator, the
+# job-in-progress marker and the instance lock. Default per OS:
+#   Linux /var/lib/transcode-worker (root) or ~/.local/state/transcode-worker
+#   macOS /Library/Application Support/transcode-worker (root) or ~/Library/Application Support/transcode-worker
+#   Windows C:\ProgramData\transcode-worker
+#state_dir: "/var/lib/transcode-worker"
+
+# Leave at least this much free space (MB) in temp_dir.
+#min_free_disk_mb: 1024
+
+# --- Talking to the orchestrator -----------------------------------------------
+
+# Heartbeat / job poll period, 1s to 5m ("5s" or a number of seconds). The
+# orchestrator can override it when the worker registers.
+#sync_interval: 5s
+
+# --- ffmpeg --------------------------------------------------------------------
+
+# ffmpeg and ffprobe executables: a name looked up on PATH, or a full path.
+#ffmpeg_path: "ffmpeg"
+#ffprobe_path: "ffprobe"
+
+# CPU priority of ffmpeg: low (keeps the PC responsive), idle, or normal.
+#priority: low
+
+# Cap on ffmpeg threads; 0 lets ffmpeg decide. Lower it to leave cores free.
+#max_threads: 0
+
+# Hardware encoders: auto (use any that pass a real test encode on this
+# machine), none, or a list from: nvenc, qsv, vaapi, videotoolbox, amf, v4l2m2m.
+#hwaccel: auto
+
+# When the requested encoder is unavailable or crashes, use another encoder of
+# the same codec (usually software) instead of failing the job.
+#encoder_fallback: true
+
+# x264/x265 preset for software encodes: ultrafast, superfast, veryfast,
+# faster, fast, medium, slow, slower, veryslow. Faster = bigger files.
+#x264_preset: veryfast
+
+# Render device for VAAPI (Intel/AMD GPUs on Linux).
+#vaapi_device: "/dev/dri/renderD128"
+
+# Abort a job (and let another worker retry it) when ffmpeg makes no progress
+# for this long, e.g. because the NAS froze. 0 disables.
+#stall_timeout: 5m
+
+# Keep the computer from going to sleep while a job runs (never while idle).
+# Windows: SetThreadExecutionState; macOS: caffeinate; Linux: systemd-inhibit.
+#prevent_sleep: true
+
+# --- Being a good houseguest -----------------------------------------------------
+
+# Take no new jobs while someone is using the PC: total CPU or RAM use above
+# these percentages. 0 disables the check.
+#busy_cpu_percent: 85
+#busy_ram_percent: 90
+
+# --- Logging ---------------------------------------------------------------------
+
+# debug, info, warn or error.
+#log_level: info
+# text or json.
+#log_format: text

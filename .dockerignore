@@ -1,0 +1,70 @@
+# Keep the build context small and deterministic. The images only need
+# go.mod, go.sum and the Go sources in cmd/, internal/, pkg/ and test/
+# (cmd/fake-orchestrator imports test/fakeorch, which embeds its dashboard).
+# Patterns are relative to the repo root.
+
+# VCS and CI
+.git
+.gitignore
+.gitattributes
+.github
+
+# Docker files themselves (BuildKit reads them separately)
+Dockerfile
+.dockerignore
+
+# Build outputs, release artifacts, coverage, profiles
+dist
+bin
+build
+/transcode-worker
+/fake-orchestrator
+**/*.exe
+**/*.test
+**/*.out
+**/*.prof
+**/coverage.html
+**/coverage.txt
+**/*.coverprofile
+
+# Vendored modules are gitignored here; never let a stale local copy leak in
+vendor
+
+# Not needed to compile anything (also keeps doc edits from busting the cache)
+docs
+deploy
+scripts
+**/*.md
+!test/**/*.md
+!internal/**/*.md
+!cmd/**/*.md
+!pkg/**/*.md
+config-example.yml
+.golangci.yml
+.goreleaser.yaml
+Makefile
+
+# Local configs and secrets
+.env
+.env.*
+config.yml
+configs/config.yml
+
+# Media produced by local experiments
+streams
+**/*.m3u8
+**/*.ts
+**/*.mkv
+**/*.mp4
+**/*.mov
+logs
+
+# Editors and OS cruft
+.idea
+.vscode
+*.code-workspace
+**/*.swp
+**/*~
+**/.DS_Store
+.fuse_hidden*
+.Trash-*

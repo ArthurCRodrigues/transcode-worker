@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  launchd job for transcode-worker on macOS (manual alternative to
+  `sudo transcode-worker service install`; use one or the other).
+
+  Create the config first with `sudo transcode-worker init` (run as root, it
+  writes /usr/local/etc/transcode-worker/config.yml, the path used below).
+
+  As a system daemon (starts at boot, before anyone logs in):
+    sudo cp io.github.arthurcrodrigues.transcode-worker.plist /Library/LaunchDaemons/
+    sudo chown root:wheel /Library/LaunchDaemons/io.github.arthurcrodrigues.transcode-worker.plist
+    sudo launchctl bootstrap system /Library/LaunchDaemons/io.github.arthurcrodrigues.transcode-worker.plist
+  Stop / remove:
+    sudo launchctl bootout system/io.github.arthurcrodrigues.transcode-worker
+
+  A daemon cannot use an SMB share you mounted in Finder (that mount belongs
+  to your login session). Mount the share with autofs instead, or install this
+  file in ~/Library/LaunchAgents to run as you while you are logged in
+  (launchctl bootstrap gui/$(id -u) ...). See docs/setup/macos.md.
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>io.github.arthurcrodrigues.transcode-worker</string>
+
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/local/bin/transcode-worker</string>
+		<string>run</string>
+		<string>--config</string>
+		<string>/usr/local/etc/transcode-worker/config.yml</string>
+	</array>
+
+	<!-- launchd's default PATH is /usr/bin:/bin:/usr/sbin:/sbin, which does not
+	     contain Homebrew's ffmpeg. -->
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+	</dict>
+
+	<!-- Start at boot/login and restart whenever it exits. -->
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ThrottleInterval</key>
+	<integer>10</integer>
+
+	<!-- Seconds between SIGTERM and SIGKILL on stop. The worker needs ~15 s to
+	     stop ffmpeg and save the job result. -->
+	<key>ExitTimeOut</key>
+	<integer>30</integer>
+
+	<!-- Be a good houseguest: lowest scheduling and I/O priority. ffmpeg
+	     inherits this. Change ProcessType to Standard if transcodes are too
+	     slow for your taste. -->
+	<key>ProcessType</key>
+	<string>Background</string>
+	<key>LowPriorityIO</key>
+	<true/>
+	<key>Nice</key>
+	<integer>10</integer>
+
+	<key>StandardOutPath</key>
+	<string>/Library/Logs/transcode-worker.log</string>
+	<key>StandardErrorPath</key>
+	<string>/Library/Logs/transcode-worker.log</string>
+</dict>
+</plist>
